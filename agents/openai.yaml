@@ -1,0 +1,4 @@
+interface:
+  display_name: "Blender 3D 打印空心化"
+  short_description: "Hollow a printable STL and preserve its exterior"
+  default_prompt: "使用 $blender-3dprint-hollow 给这个 STL 留下指定壁厚的外壳，并保留原外形。"
