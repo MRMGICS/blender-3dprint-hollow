@@ -73,12 +73,35 @@ def mesh_object(path):
     return obj
 
 
+def _fmt_coords(points, limit=10):
+    shown = [f"({p[0]:.2f}, {p[1]:.2f}, {p[2]:.2f})" for p in points[:limit]]
+    suffix = ", ..." if len(points) > limit else ""
+    return "[" + ", ".join(shown) + suffix + "]"
+
+
 def check_topology(mesh, label):
     require(len(mesh.faces) > 0, f"{label} has no triangles.")
-    require(all(e.is_manifold and e.is_contiguous for e in mesh.edges),
-            f"{label} has open edges, non-manifold edges, or inconsistent winding.")
-    require(all(v.is_manifold for v in mesh.verts), f"{label} has non-manifold vertices.")
-    require(all(f.calc_area() > 0 for f in mesh.faces), f"{label} has a degenerate triangle.")
+    bad_edges = [e for e in mesh.edges if not (e.is_manifold and e.is_contiguous)]
+    if bad_edges:
+        mids = [(e.verts[0].co + e.verts[1].co) * 0.5 for e in bad_edges[:10]]
+        raise ValueError(
+            f"{label} has {len(bad_edges)} open, non-manifold, or inconsistently wound edges. "
+            f"Sample coords (mm): {_fmt_coords(mids)}."
+        )
+    bad_verts = [v for v in mesh.verts if not v.is_manifold]
+    if bad_verts:
+        coords = [v.co for v in bad_verts[:10]]
+        raise ValueError(
+            f"{label} has {len(bad_verts)} non-manifold vertices. "
+            f"Sample coords (mm): {_fmt_coords(coords)}."
+        )
+    degen_faces = [f for f in mesh.faces if f.calc_area() <= 0]
+    if degen_faces:
+        centers = [f.calc_center_median() for f in degen_faces[:10]]
+        raise ValueError(
+            f"{label} has {len(degen_faces)} degenerate triangles. "
+            f"Sample coords (mm): {_fmt_coords(centers)}."
+        )
 
 
 def face_components(mesh):
@@ -107,13 +130,25 @@ def array_volume(triangles):
     return np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6
 
 
-def check_outer(tree, faces):
+def check_outer(tree, faces, vertices):
+    pair_count = 0
+    affected = set()
+    sample_centers = []
     for left, right in tree.overlap(tree):
         if left >= right:
             continue
         a, b = faces[left], faces[right]
         if all(v != w for v in a for w in b):
-            raise ValueError("The input exterior has intersecting triangles. Use a repaired STL.")
+            pair_count += 1
+            if left not in affected and len(sample_centers) < 10:
+                sample_centers.append(vertices[a].mean(axis=0))
+            affected.add(left)
+            affected.add(right)
+    if pair_count:
+        raise ValueError(
+            f"The input exterior has {pair_count} intersecting triangle pairs ({len(affected)} faces). "
+            f"Sample coords (mm): {_fmt_coords(sample_centers)}. Use a repaired STL."
+        )
 
 
 def grid_axes(lower, upper, thickness, requested_step):
@@ -147,6 +182,41 @@ def column_crossings(tree, x, y, start, end, epsilon):
         crossings.append(location.z)
         start = max(start, location.z) + epsilon
     return crossings
+
+
+def filter_noise_cavities(vertices, faces, min_volume_mm3=50.0, min_span_mm=8.0):
+    """Drop tiny single-voxel marching-cubes micro-bubbles while keeping all meaningful cavities."""
+    temp_mesh = bpy.data.meshes.new("Cavity noise filter")
+    temp_mesh.from_pydata(vertices.tolist(), [], faces.tolist())
+    bm = bmesh.new()
+    bm.from_mesh(temp_mesh)
+    try:
+        components = face_components(bm)
+    finally:
+        bm.free()
+        bpy.data.meshes.remove(temp_mesh)
+
+    records = []
+    for indices in components:
+        comp_faces = faces[indices]
+        vol = array_volume(vertices[comp_faces])
+        if vol > 0:
+            comp_faces = comp_faces[:, ::-1]
+        span = float(np.ptp(vertices[np.unique(comp_faces)], axis=0).max())
+        records.append((abs(vol), span, comp_faces))
+
+    kept = [cf for abs_vol, span, cf in records if abs_vol >= min_volume_mm3 or span >= min_span_mm]
+    if not kept and records:
+        kept = [max(records, key=lambda item: item[0])[2]]
+    dropped = len(records) - len(kept)
+    if dropped:
+        print(
+            f"Filtered {dropped} tiny noise cavity shell(s) (<{min_volume_mm3:g} mm^3 and <{min_span_mm:g} mm).",
+            flush=True,
+        )
+    combined = np.concatenate(kept, axis=0)
+    used_idx, inverse = np.unique(combined, return_inverse=True)
+    return vertices[used_idx], inverse.reshape(-1, 3)
 
 
 def cavity_mesh(tree, outer_points, thickness, requested_step, marching_cubes):
@@ -185,8 +255,7 @@ def cavity_mesh(tree, outer_points, thickness, requested_step, marching_cubes):
         values, level=0, spacing=(step, step, step), allow_degenerate=False
     )
     vertices = (vertices + origin).astype(np.float32)
-    if array_volume(vertices[faces]) > 0:
-        faces = faces[:, ::-1]
+    vertices, faces = filter_noise_cavities(vertices, faces)
     return MeshArrays(vertices, faces), step
 
 
@@ -403,7 +472,7 @@ def main():
         require(len(face_components(bm)) == 1,
                 "This skill expects one connected exterior. Use a single closed solid as input.")
         tree = BVHTree.FromBMesh(bm)
-        check_outer(tree, outer.faces)
+        check_outer(tree, outer.faces, outer.vertices)
         inner, step = cavity_mesh(tree, outer.vertices, args.thickness_mm, args.grid_mm, marching_cubes)
         sampled, cavity_count = verify_geometry(tree, inner, extent[2], step, args.thickness_mm)
     finally:
